@@ -527,6 +527,11 @@ func (c *tlsClient) runRenegotiation(channel *tlsControlChannel, mustNegotiate t
 		return nil, handshakeErr
 	}
 	channel.setTLSConnection(tlsConnection)
+	// Upstream key_method_2_write runs auth_user_pass_setup on every key exchange.
+	err := c.authentication.acquireSessionCredentials(c.sessionContext, c.options.Authentication, c.tunnel.snapshot())
+	if err != nil {
+		return nil, err
+	}
 	exchange, err := c.exchangeKeyMethod(tlsConnection, mustNegotiate, true)
 	if err != nil {
 		return nil, err

@@ -342,7 +342,7 @@ func mergeTunnelDNSServers(destination []TunnelDNSServer, servers []TunnelDNSSer
 }
 
 func (c *tlsClient) clearAuthToken() bool {
-	stagedUsername := c.authentication.loadStagedCredentials().username
+	stagedUsername := c.authentication.authTokenFallbackUsername(c.authentication.loadStagedCredentials())
 	c.tunnel.access.Lock()
 	_, _, tokenDefined := resolveAuthTokenCredentials(c.options.Authentication, c.tunnel.configuration, stagedUsername)
 	c.tunnel.configuration.AuthToken = ""
