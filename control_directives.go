@@ -84,7 +84,7 @@ func (c *tlsClient) handleServerPushedInfo(controlRecord []byte, deadline time.T
 		return false
 	}
 	challenge.ID = newChallengeID()
-	username := c.authentication.loadStagedCredentials().username
+	username := c.authentication.authTokenFallbackUsername(c.authentication.loadStagedCredentials())
 	if username == "" {
 		username = c.options.Authentication.Username
 	}
