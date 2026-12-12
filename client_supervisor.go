@@ -4,7 +4,6 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"crypto/x509"
-	"encoding/base64"
 	"errors"
 	"math/big"
 	"net"
@@ -12,20 +11,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sagernet/sing-openvpn/proto"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
-)
-
-const (
-	clientReconnectInitialBackoff = time.Second
-	clientReconnectMaximumBackoff = 60 * time.Second
 )
 
 var errClientSessionConfiguration = E.New("client session configuration error")
 
 type clientSession interface {
 	Initialize(ctx context.Context) error
-	Start() error
+	Start()
 	Done() <-chan error
 	WriteDataPackets(packets [][]byte) error
 	WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error
@@ -105,295 +100,107 @@ func classifyClientSessionError(err error) clientSessionErrorClass {
 	return clientSessionErrorRetryable
 }
 
-// Upstream auth_user_pass_setup (ssl.c) runs before every connection attempt but
-// queries the credentials only while neither auth_user_pass nor auth_token is
-// defined, so an answered challenge is asked for exactly once.
-func (c *Client) acquireSessionCredentials(ctx context.Context, useActiveAuthToken bool) error {
-	if c.mode != ModeTLS {
-		return nil
-	}
-	if c.loadStagedCredentials().defined {
-		return nil
-	}
-	if useActiveAuthToken {
-		_, _, tokenDefined := c.activeAuthTokenCredentials("")
-		if tokenDefined {
-			return nil
-		}
-	}
-	authentication := c.options.Authentication
-	if authentication.StaticChallenge == "" {
-		if isInteractiveUserPassAuth(authentication) && authentication.Password == "" {
-			return c.acquireInteractiveUserPass(ctx, authentication.Username)
-		}
-		c.stageCredentials(authentication.Username, authentication.Password, false)
-		return nil
-	}
-	username := authentication.Username
-	password := authentication.Password
-	var response ChallengeResponse
-	var err error
-	if username == "" && password == "" {
-		response, err = c.awaitChallengeResponse(ctx, Challenge{
-			Kind:          ChallengeCredentials,
-			Username:      authentication.Username,
-			SecretMessage: authentication.StaticChallenge,
-			Echo:          authentication.StaticChallengeEcho,
-		})
-		if err != nil {
-			return err
-		}
-		username = response.Username
-		password = response.Password
-	} else {
-		response, err = c.awaitChallengeResponse(ctx, Challenge{
-			Kind:     ChallengeSecret,
-			Username: authentication.Username,
-			Message:  authentication.StaticChallenge,
-			Echo:     authentication.StaticChallengeEcho,
-		})
-		if err != nil {
-			return err
-		}
-	}
-	// Upstream get_user_pass_cr (misc.c) packs static challenge answers as
-	// SCRV1:<base64 password>:<base64 answer>.
-	encodedPassword := base64.StdEncoding.EncodeToString([]byte(password))
-	encodedResponse := base64.StdEncoding.EncodeToString([]byte(response.Secret))
-	c.stageCredentials(username, "SCRV1:"+encodedPassword+":"+encodedResponse, true)
-	return nil
-}
-
-func (c *Client) acquireInteractiveUserPass(ctx context.Context, username string) error {
-	for {
-		response, err := c.awaitChallengeResponse(ctx, Challenge{
-			Kind:     ChallengeCredentials,
-			Username: username,
-		})
-		if err != nil {
-			return err
-		}
-		if response.Username != "" {
-			username = response.Username
-		}
-		if username == "" || response.Password == "" {
-			c.notePreviousAuthFailure("username and password are required")
-			continue
-		}
-		c.stageCredentials(username, response.Password, false)
-		return nil
-	}
-}
-
-func (c *Client) interceptAuthChallenge(ctx context.Context, sessionErr error) (bool, error) {
-	challengeErr, isChallenge := E.Cast[*AuthChallengeError](sessionErr)
-	if isChallenge {
-		// Upstream receive_auth_failed (push.c) purges auth_user_pass before it
-		// stores the challenge, so the next auth_user_pass_setup asks for the
-		// answer instead of reusing the rejected credentials.
-		rejected := c.loadStagedCredentials()
-		c.purgeStagedCredentials()
-		if c.lastSentChallengeResponse() {
-			c.notePreviousAuthFailure(ErrAuthenticationFailed.Error())
-		}
-		response, err := c.awaitChallengeResponse(ctx, Challenge{
-			Kind:     ChallengeSecret,
-			Username: challengeErr.Challenge.Username,
-			Message:  challengeErr.Challenge.ChallengeText,
-			Echo:     challengeErr.Challenge.Echo,
-		})
-		if err != nil {
-			return false, err
-		}
-		username := challengeErr.Challenge.Username
-		if username == "" {
-			username = rejected.username
-		}
-		c.stageCredentials(
-			username,
-			// Upstream get_user_pass_cr (misc.c) packs dynamic challenge answers as CRV1::<state_id>::<response>.
-			"CRV1::"+challengeErr.Challenge.StateID+"::"+response.Secret,
-			true,
-		)
-		return true, nil
-	}
-	if !E.IsMulti(sessionErr, ErrAuthenticationFailed) {
-		return false, nil
-	}
-	_, isTemporary := E.Cast[*AuthFailedTemporaryError](sessionErr)
-	if isTemporary {
-		return false, nil
-	}
-	_, isTokenFailure := E.Cast[*AuthTokenAuthenticationFailedError](sessionErr)
-	if isTokenFailure {
-		return false, nil
-	}
-	authentication := c.options.Authentication
-	if isInteractiveUserPassAuth(authentication) {
-		rejected := c.loadStagedCredentials()
-		c.purgeStagedCredentials()
-		c.notePreviousAuthFailure(interactiveAuthFailureReason(sessionErr))
-		username := rejected.username
-		if username == "" {
-			username = authentication.Username
-		}
-		err := c.acquireInteractiveUserPass(ctx, username)
-		if err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	if !c.lastSentChallengeResponse() {
-		return false, nil
-	}
-	c.purgeStagedCredentials()
-	c.notePreviousAuthFailure(interactiveAuthFailureReason(sessionErr))
-	return true, nil
-}
-
-func interactiveAuthFailureReason(sessionErr error) string {
-	terminalFailure, isTerminalFailure := E.Cast[*AuthFailedTerminalError](sessionErr)
-	if isTerminalFailure && terminalFailure.Reason != "" {
-		return terminalFailure.Reason
-	}
-	return ErrAuthenticationFailed.Error()
-}
-
 func (c *Client) runSupervisor(ctx context.Context) {
 	defer close(c.lifecycle.supervisorDone)
 	defer c.closeSupervisorReadableState()
-	backoff := clientReconnectInitialBackoff
-	firstSession := true
-	cursor := clientConnectionCursor{}
-	for {
-		if ctx.Err() != nil || c.isClosed() {
-			return
-		}
-		if !c.waitResumed(ctx) {
-			return
-		}
-		err := c.acquireSessionCredentials(ctx, !firstSession)
-		if err != nil {
-			if ctx.Err() != nil || c.isClosed() {
+	cursor := clientConnectionCursor{attempts: 1}
+	var activeCtx context.Context
+	for ctx.Err() == nil {
+		c.lifecycle.access.Lock()
+		if c.lifecycle.suspended {
+			changed := c.lifecycle.stateChanged
+			c.lifecycle.access.Unlock()
+			select {
+			case <-ctx.Done():
 				return
-			}
-			c.setTerminalError(err)
-			return
-		}
-		remote := c.remotes[cursor.remoteIndex]
-		remote.addressIndex = cursor.addressIndex
-		var session clientSession
-		session, err = c.newClientSession(!firstSession, remote)
-		var stopSessionOnContextDone func() bool
-		if err == nil {
-			err = session.Initialize(ctx)
-		}
-		if err == nil {
-			stopSessionOnContextDone = context.AfterFunc(ctx, func() {
-				_ = session.Close()
-			})
-			if !c.setCurrentSession(ctx, session) {
-				stopSessionOnContextDone()
-				_ = session.Close()
-				return
-			}
-			err = session.Start()
-		}
-		if err != nil {
-			if stopSessionOnContextDone != nil {
-				stopSessionOnContextDone()
-			}
-			if session != nil {
-				_ = session.Close()
-				c.clearCurrentSession(session)
-			}
-			if ctx.Err() != nil || c.isClosed() {
-				return
-			}
-			if errors.Is(err, ErrClientSuspended) || c.isSuspended() {
-				backoff = clientReconnectInitialBackoff
+			case <-changed:
 				continue
 			}
-			retryNow, replacementErr := c.interceptAuthChallenge(ctx, err)
-			if retryNow {
-				backoff = clientReconnectInitialBackoff
-				continue
-			}
-			if replacementErr != nil {
-				err = replacementErr
-			}
-			if classifyClientSessionError(err) == clientSessionErrorTerminal {
-				c.setTerminalError(err)
-				return
-			}
-			cursor = c.nextConnectionCursor(cursor, err, false)
-			backoff = applyClientSessionErrorBackoff(err, backoff)
-			if c.options.Logger != nil {
-				if errors.Is(err, errClientSessionConfiguration) {
-					c.options.Logger.ErrorContext(ctx, "session with ", remote.address, " over ", remote.remote.Protocol, " failed; retrying in ", backoff, ": ", err)
-				} else {
-					c.options.Logger.DebugContext(ctx, "session with ", remote.address, " over ", remote.remote.Protocol, " failed; retrying in ", backoff, ": ", err)
-				}
-			}
-			if !waitClientReconnectBackoff(ctx, backoff) {
-				return
-			}
-			backoff = min(backoff*2, clientReconnectMaximumBackoff)
-			continue
 		}
-		if c.options.Logger != nil {
-			if firstSession {
-				c.options.Logger.InfoContext(ctx, "tunnel established to ", remote.address, " over ", remote.remote.Protocol)
-			} else {
-				c.options.Logger.InfoContext(ctx, "tunnel re-established to ", remote.address, " over ", remote.remote.Protocol)
-			}
+		if activeCtx == nil || activeCtx.Err() != nil {
+			activeCtx, c.lifecycle.cancelActive = context.WithCancel(ctx)
 		}
-		firstSession = false
-		backoff = clientReconnectInitialBackoff
-		c.clearPreviousAuthFailure()
-		if c.isSuspended() {
-			session.Fail(ErrClientSuspended)
+		attemptCtx, cancel := context.WithCancel(activeCtx)
+		c.lifecycle.cancelAttempt = cancel
+		c.lifecycle.access.Unlock()
+
+		retry := c.runAttempt(activeCtx, attemptCtx, &cursor)
+		if attemptCtx.Err() != nil {
+			cursor.attempts = 1
 		}
-		sessionErr := <-session.Done()
-		stopSessionOnContextDone()
-		_ = session.Close()
-		c.clearCurrentSession(session)
-		if ctx.Err() != nil || c.isClosed() {
+		cancel()
+		if !retry {
 			return
 		}
-		if errors.Is(sessionErr, ErrClientSuspended) || c.isSuspended() {
-			backoff = clientReconnectInitialBackoff
-			continue
-		}
-		if sessionErr == nil {
-			return
-		}
-		retryNow, replacementErr := c.interceptAuthChallenge(ctx, sessionErr)
-		if retryNow {
-			backoff = clientReconnectInitialBackoff
-			continue
-		}
-		if replacementErr != nil {
-			sessionErr = replacementErr
-		}
-		if classifyClientSessionError(sessionErr) == clientSessionErrorTerminal {
-			c.setTerminalError(sessionErr)
-			return
-		}
-		cursor = c.nextConnectionCursor(cursor, sessionErr, true)
-		backoff = applyClientSessionErrorBackoff(sessionErr, backoff)
-		if c.options.Logger != nil {
-			if errors.Is(sessionErr, errClientSessionConfiguration) {
-				c.options.Logger.ErrorContext(ctx, "session with ", remote.address, " over ", remote.remote.Protocol, " ended; retrying in ", backoff, ": ", sessionErr)
-			} else {
-				c.options.Logger.DebugContext(ctx, "session with ", remote.address, " over ", remote.remote.Protocol, " ended; retrying in ", backoff, ": ", sessionErr)
-			}
-		}
-		if !waitClientReconnectBackoff(ctx, backoff) {
-			return
-		}
-		backoff = min(backoff*2, clientReconnectMaximumBackoff)
 	}
+}
+
+func (c *Client) runAttempt(ctx, attemptCtx context.Context, cursor *clientConnectionCursor) bool {
+	if c.mode == ModeTLS {
+		var previous TunnelConfiguration
+		if cursor.connected {
+			previous = c.tunnel.Load().snapshot()
+		}
+		err := c.authentication.acquireSessionCredentials(ctx, c.options.Authentication, previous)
+		if err != nil {
+			return !c.setTerminalError(ctx, err)
+		}
+	}
+	if attemptCtx.Err() != nil {
+		return true
+	}
+	remote := c.remotes[cursor.remoteIndex]
+	remote.addressIndex = cursor.addressIndex
+	established, sessionErr := c.runSession(attemptCtx, remote, cursor.connected)
+	if established {
+		cursor.connected = true
+		cursor.attempts = 0
+	}
+	if attemptCtx.Err() != nil {
+		return true
+	}
+	if sessionErr == nil {
+		return false
+	}
+	if cursor.addressIndex > 0 && errors.Is(sessionErr, ErrRemoteAddressExhausted) {
+		cursor.nextRemote(len(c.remotes))
+		return true
+	}
+	retryNow, replacementErr := c.authentication.interceptAuthChallenge(ctx, c.options.Authentication, sessionErr)
+	if retryNow {
+		return true
+	}
+	if replacementErr != nil {
+		sessionErr = replacementErr
+	}
+	if classifyClientSessionError(sessionErr) == clientSessionErrorTerminal {
+		return !c.setTerminalError(ctx, sessionErr)
+	}
+	c.lifecycle.access.Lock()
+	if attemptCtx.Err() != nil {
+		c.lifecycle.access.Unlock()
+		return true
+	}
+	c.lifecycle.lastError = sessionErr
+	c.signalStateChangedLocked()
+	c.lifecycle.access.Unlock()
+	delay := c.retrySession(cursor, sessionErr, established)
+	if c.options.Logger != nil {
+		status := " failed; retrying in "
+		if established {
+			status = " ended; retrying in "
+		}
+		if errors.Is(sessionErr, errClientSessionConfiguration) {
+			c.options.Logger.ErrorContext(ctx, "session with ", remote.address, " over ", remote.remote.Protocol, status, delay, ": ", sessionErr)
+		} else {
+			c.options.Logger.DebugContext(ctx, "session with ", remote.address, " over ", remote.remote.Protocol, status, delay, ": ", sessionErr)
+		}
+	}
+	select {
+	case <-attemptCtx.Done():
+	case <-time.After(delay):
+	}
+	return true
 }
 
 func (c *Client) closeSupervisorReadableState() {
@@ -401,49 +208,58 @@ func (c *Client) closeSupervisorReadableState() {
 	if !c.lifecycle.closed && c.lifecycle.terminalError == nil {
 		c.lifecycle.closed = true
 		c.lifecycle.currentSession = nil
-		c.stopDataReadsLocked()
 	}
 	c.signalStateChangedLocked()
 	c.lifecycle.access.Unlock()
 }
 
-func waitClientReconnectBackoff(ctx context.Context, backoff time.Duration) bool {
-	timer := time.NewTimer(backoff)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func applyClientSessionErrorBackoff(err error, backoff time.Duration) time.Duration {
-	temporaryError, retryableAuthFailure := E.Cast[*AuthFailedTemporaryError](err)
-	if !retryableAuthFailure || temporaryError.BackoffSeconds == 0 {
-		return backoff
-	}
-	serverBackoff := time.Duration(temporaryError.BackoffSeconds) * time.Second
-	return max(backoff, serverBackoff)
-}
-
-func (c *Client) newClientSession(useActiveAuthToken bool, remote clientRemote) (clientSession, error) {
-	c.resetSessionConfiguration(remote)
+func (c *Client) runSession(ctx context.Context, remote clientRemote, reconnecting bool) (bool, error) {
+	tunnel := c.newTunnel(remote)
+	var session clientSession
+	var err error
 	if c.mode == ModeStaticKey {
-		session, err := newStaticKeyClientSession(c, remote)
-		if err != nil {
-			return nil, err
-		}
-		return session, nil
+		session, err = newStaticKeyClientSession(c.options, remote, tunnel)
+	} else {
+		session, err = newTLSClient(c.options, &c.authentication, reconnecting, remote, tunnel)
 	}
-	if c.options.Mode == ModeTLS {
-		session, err := newTLSClient(c, useActiveAuthToken, remote)
-		if err != nil {
-			return nil, err
-		}
-		return session, nil
+	if err != nil {
+		return false, err
 	}
-	return nil, ErrUnsupportedMode
+	defer func() {
+		_ = session.Close()
+		tunnel.loops.Wait()
+		c.dataPlane.incomingDataPackets.Drain((*buf.Buffer).Release)
+		c.clearCurrentSession(session)
+	}()
+	stop := context.AfterFunc(ctx, func() {
+		_ = session.Close()
+	})
+	defer stop()
+	err = session.Initialize(ctx)
+	c.lifecycle.access.Lock()
+	if ctx.Err() != nil {
+		c.lifecycle.access.Unlock()
+		return false, ctx.Err()
+	}
+	c.tunnel.Store(tunnel)
+	if err != nil {
+		c.lifecycle.access.Unlock()
+		return false, err
+	}
+	c.authentication.completeLogin()
+	c.lifecycle.lastError = nil
+	c.lifecycle.currentSession = session
+	c.signalStateChangedLocked()
+	c.lifecycle.access.Unlock()
+	session.Start()
+	if c.options.Logger != nil {
+		if reconnecting {
+			c.options.Logger.InfoContext(ctx, "tunnel re-established to ", remote.address, " over ", remote.remote.Protocol)
+		} else {
+			c.options.Logger.InfoContext(ctx, "tunnel established to ", remote.address, " over ", remote.remote.Protocol)
+		}
+	}
+	return true, <-session.Done()
 }
 
 func (c *Client) checkSessionMaterial() error {
@@ -463,40 +279,6 @@ func (c *Client) checkSessionMaterial() error {
 		return E.Cause(err, "load TLS configuration")
 	}
 	return nil
-}
-
-func (c *Client) resetSessionConfiguration(remote clientRemote) {
-	c.tunnel.access.Lock()
-	tunnelConfiguration := buildInitialTunnelConfiguration(c.options)
-	tunnelConfiguration.ExplicitExitNotify = c.options.Transport.ExplicitExitNotify
-	if c.options.Pull.Enabled && strings.HasPrefix(remote.remote.Protocol, "udp") && c.options.Timing.PingRestart == 0 && !c.options.Timing.PingRestartDisabled {
-		tunnelConfiguration.PingRestart = prePullInitialPingRestart
-	}
-	tunnelConfiguration.AuthToken = c.tunnel.authToken
-	tunnelConfiguration.AuthTokenUser = c.tunnel.authTokenUser
-	c.tunnel.configuration = tunnelConfiguration
-	c.tunnel.pulledOptionsReceived = false
-	c.tunnel.modernDNSConfigured = false
-	c.tunnel.modernSearchDomains = nil
-	c.tunnel.deferInitialEvent = false
-	c.tunnel.pullFilterRejection = ""
-	c.tunnel.compressionPushRejection = ""
-	c.dataPlane.framing.Store(newDataChannelFraming(c.dataPlane.compression, c.options.DataChannel.Fragment, c.dataPlane.allowCompressionPolicy))
-	c.dataPlane.incomingPacketDropLog.Reset()
-	c.dataPlane.outgoingPacketDropLog.Reset()
-	c.tunnel.access.Unlock()
-}
-
-func (c *Client) setCurrentSession(ctx context.Context, session clientSession) bool {
-	c.lifecycle.access.Lock()
-	if c.lifecycle.closed || ctx.Err() != nil {
-		c.lifecycle.access.Unlock()
-		return false
-	}
-	c.lifecycle.currentSession = session
-	c.signalStateChangedLocked()
-	c.lifecycle.access.Unlock()
-	return true
 }
 
 func (c *Client) clearCurrentSession(session clientSession) {
@@ -519,69 +301,28 @@ func (c *Client) signalStateChangedLocked() {
 	c.lifecycle.stateChanged = make(chan struct{})
 }
 
-func (c *Client) isSuspended() bool {
+func (c *Client) setTerminalError(ctx context.Context, err error) bool {
 	c.lifecycle.access.Lock()
 	defer c.lifecycle.access.Unlock()
-	return c.lifecycle.suspended.Load()
-}
-
-func (c *Client) waitResumed(ctx context.Context) bool {
-	c.lifecycle.access.Lock()
-	if !c.lifecycle.suspended.Load() {
-		c.lifecycle.access.Unlock()
-		return true
-	}
-	resumed := c.lifecycle.resumed
-	c.lifecycle.access.Unlock()
-	select {
-	case <-ctx.Done():
+	if ctx.Err() != nil {
 		return false
-	case <-resumed:
-		return true
 	}
-}
-
-func (c *Client) setTerminalError(err error) {
-	c.lifecycle.access.Lock()
 	c.lifecycle.terminalError = err
-	c.stopDataReadsLocked()
 	c.signalStateChangedLocked()
-	c.lifecycle.access.Unlock()
+	return true
 }
 
 func (c *Client) readySession() clientSession {
 	c.lifecycle.access.Lock()
 	defer c.lifecycle.access.Unlock()
-	if c.lifecycle.closed || c.lifecycle.terminalError != nil || c.lifecycle.currentSession == nil || !c.lifecycle.currentSession.Ready() {
+	return c.readySessionLocked()
+}
+
+func (c *Client) readySessionLocked() clientSession {
+	if c.lifecycle.closed || c.lifecycle.suspended || c.lifecycle.terminalError != nil || c.lifecycle.currentSession == nil || !c.lifecycle.currentSession.Ready() {
 		return nil
 	}
 	return c.lifecycle.currentSession
-}
-
-func (c *Client) currentDataReadError() error {
-	c.lifecycle.access.Lock()
-	defer c.lifecycle.access.Unlock()
-	if c.lifecycle.terminalError != nil {
-		return c.lifecycle.terminalError
-	}
-	if c.lifecycle.closed {
-		return ErrClientClosed
-	}
-	return nil
-}
-
-func (c *Client) isClosed() bool {
-	c.lifecycle.access.Lock()
-	defer c.lifecycle.access.Unlock()
-	return c.lifecycle.closed
-}
-
-func (c *Client) stopDataReadsLocked() {
-	if c.lifecycle.dataReadStopped {
-		return
-	}
-	close(c.lifecycle.dataReadDone)
-	c.lifecycle.dataReadStopped = true
 }
 
 type clientRemote struct {
@@ -589,6 +330,27 @@ type clientRemote struct {
 	address          string
 	transportNetwork string
 	addressIndex     int
+}
+
+func (r clientRemote) dial(ctx context.Context, transport ClientTransportOptions) (proto.PacketConnection, error) {
+	var connection net.Conn
+	var err error
+	if transport.DialContextWithAddressIndex != nil {
+		connection, err = transport.DialContextWithAddressIndex(ctx, r.transportNetwork, r.address, r.addressIndex)
+	} else if transport.DialContext != nil {
+		connection, err = transport.DialContext(ctx, r.transportNetwork, r.address)
+	} else {
+		connection, err = (&net.Dialer{}).DialContext(ctx, r.transportNetwork, r.address)
+	}
+	if err != nil {
+		return nil, err
+	}
+	packetConnection, err := proto.NewPacketConnection(connection, r.remote.Protocol)
+	if err != nil {
+		_ = connection.Close()
+		return nil, err
+	}
+	return packetConnection, nil
 }
 
 func resolveClientRemotes(options *ClientOptions) ([]clientRemote, error) {

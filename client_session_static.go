@@ -13,7 +13,9 @@ import (
 )
 
 type staticKeyClientSession struct {
-	parent           *Client
+	transport        ClientTransportOptions
+	timing           ClientTimingOptions
+	tunnel           *clientTunnel
 	remote           clientRemote
 	sessionManager   *proto.SessionManager
 	dataCodec        dataCodec
@@ -35,20 +37,20 @@ type staticKeyClientSession struct {
 	lastOutboundTime time.Time
 }
 
-func newStaticKeyClientSession(parent *Client, remote clientRemote) (*staticKeyClientSession, error) {
+func newStaticKeyClientSession(options ClientOptions, remote clientRemote, tunnel *clientTunnel) (*staticKeyClientSession, error) {
 	sessionManager, err := proto.NewSessionManager()
 	if err != nil {
 		return nil, err
 	}
 	replayWindowSize, replayWindowTime := dataReplayWindowParameters(
-		parent.options.DataChannel.ReplayWindow,
-		parent.options.DataChannel.ReplayWindowTime,
+		options.DataChannel.ReplayWindow,
+		options.DataChannel.ReplayWindowTime,
 	)
 	codec, err := newStaticKeyDataCodec(
-		parent.options.StaticKey,
-		parent.options.KeyDirection,
-		parent.options.DataChannel.Cipher,
-		parent.options.DataChannel.Auth,
+		options.StaticKey,
+		options.KeyDirection,
+		options.DataChannel.Cipher,
+		options.DataChannel.Auth,
 		replayWindowSize,
 		replayWindowTime,
 	)
@@ -59,7 +61,9 @@ func newStaticKeyClientSession(parent *Client, remote clientRemote) (*staticKeyC
 		return nil, err
 	}
 	return &staticKeyClientSession{
-		parent:         parent,
+		transport:      options.Transport,
+		timing:         options.Timing,
+		tunnel:         tunnel,
 		remote:         remote,
 		sessionManager: sessionManager,
 		dataCodec:      codec,
@@ -78,67 +82,31 @@ func (s *staticKeyClientSession) Initialize(ctx context.Context) error {
 		cancelSession()
 		return net.ErrClosed
 	}
-	var underlyingConnection net.Conn
-	var err error
-	if s.parent.options.Transport.DialContextWithAddressIndex != nil {
-		underlyingConnection, err = s.parent.options.Transport.DialContextWithAddressIndex(sessionContext, s.remote.transportNetwork, s.remote.address, s.remote.addressIndex)
-	} else if s.parent.options.Transport.DialContext != nil {
-		underlyingConnection, err = s.parent.options.Transport.DialContext(sessionContext, s.remote.transportNetwork, s.remote.address)
-	} else {
-		underlyingConnection, err = (&net.Dialer{}).DialContext(sessionContext, s.remote.transportNetwork, s.remote.address)
-	}
+	packetConnection, err := s.remote.dial(sessionContext, s.transport)
 	if err != nil {
-		cancelSession()
-		return err
-	}
-	packetConnection, err := proto.NewPacketConnection(underlyingConnection, s.remote.remote.Protocol)
-	if err != nil {
-		_ = underlyingConnection.Close()
 		cancelSession()
 		return err
 	}
 	s.access.Lock()
-	if s.closed {
-		s.access.Unlock()
+	defer s.access.Unlock()
+	if s.closed || sessionContext.Err() != nil {
 		_ = packetConnection.Close()
 		cancelSession()
 		return net.ErrClosed
 	}
 	s.packetConnection = packetConnection
-	s.access.Unlock()
-	sessionErr := sessionContext.Err()
-	if sessionErr != nil {
-		_ = packetConnection.Close()
-		cancelSession()
-		return sessionErr
-	}
-	return nil
-}
-
-func (s *staticKeyClientSession) Start() error {
-	if s.packetConnection == nil || s.sessionContext == nil {
-		return ErrDataChannelNotReady
-	}
-	s.access.Lock()
-	if s.closed {
-		s.access.Unlock()
-		return net.ErrClosed
-	}
-	sessionErr := s.sessionContext.Err()
-	if sessionErr != nil {
-		s.access.Unlock()
-		return sessionErr
-	}
 	s.sessionManager.SetNegotiationState(proto.NegotiationStatePreStart)
 	s.sessionManager.SetNegotiationState(proto.NegotiationStateControlReady)
 	now := time.Now()
 	s.lastInboundTime = now
 	s.lastOutboundTime = now
 	s.ready = true
-	go s.readLoop()
-	s.access.Unlock()
-	s.parent.emitTunnelConfigurationEvent(TunnelConfigurationEventInitial)
 	return nil
+}
+
+func (s *staticKeyClientSession) Start() {
+	s.tunnel.publish(TunnelConfigurationEventInitial)
+	s.tunnel.startLoop(s.readLoop)
 }
 
 func (s *staticKeyClientSession) Done() <-chan error {
@@ -167,7 +135,7 @@ func (s *staticKeyClientSession) WriteDataPackets(packets [][]byte) error {
 	s.writeAccess.Lock()
 	defer s.writeAccess.Unlock()
 	transportHeaderSize := dataTransportHeaderSize(s.remote.remote.Protocol)
-	preparedPayloads := s.parent.outgoingDataPayloadBatches(packets, s.dataCodec, transportHeaderSize, openVPNOuterTransportOverhead(s.remote.remote.Protocol, s.packetConnection.RemoteAddr()))
+	preparedPayloads := s.tunnel.data.outgoingDataPayloadBatches(packets, s.dataCodec, transportHeaderSize, openVPNOuterTransportOverhead(s.remote.remote.Protocol, s.packetConnection.RemoteAddr()))
 	preparedPacketCount := 0
 	for _, outgoingPayloads := range preparedPayloads {
 		preparedPacketCount += len(outgoingPayloads)
@@ -266,7 +234,7 @@ func (s *staticKeyClientSession) readLoop() {
 		for _, rawPacketBuffer := range rawPacketBuffers {
 			_, decodedPayload, decodeError := s.dataCodec.Decode(nil, rawPacketBuffer.Bytes())
 			if decodeError != nil {
-				s.parent.dataPlane.incomingPacketDropLog.Log(decodeError)
+				s.tunnel.data.incomingPacketDropLog.Log(decodeError)
 				// Upstream process_incoming_link_part1 (forward.c) registers
 				// SIGUSR1 for an openvpn_decrypt failure while
 				// link_socket_connection_oriented holds, which restarts the
@@ -278,9 +246,9 @@ func (s *staticKeyClientSession) readLoop() {
 				continue
 			}
 			authenticatedPacketReceived = true
-			framedPayload, framingComplete, framingError := s.parent.decodeIncomingDataFraming(decodedPayload)
+			framedPayload, framingComplete, framingError := s.tunnel.data.decodeIncomingDataFraming(decodedPayload)
 			if framingError != nil {
-				s.parent.dataPlane.incomingPacketDropLog.Log(framingError)
+				s.tunnel.data.incomingPacketDropLog.Log(framingError)
 				continue
 			}
 			if !framingComplete {
@@ -305,7 +273,7 @@ func (s *staticKeyClientSession) readLoop() {
 			s.lastInboundTime = time.Now()
 			s.access.Unlock()
 		}
-		s.parent.handleIncomingDataPayloads(decodedPayloads, s.dataCodec, dataTransportHeaderSize(s.remote.remote.Protocol), openVPNOuterTransportOverhead(s.remote.remote.Protocol, s.packetConnection.RemoteAddr()))
+		s.tunnel.data.handleIncomingDataPayloads(decodedPayloads, s.dataCodec, dataTransportHeaderSize(s.remote.remote.Protocol), openVPNOuterTransportOverhead(s.remote.remote.Protocol, s.packetConnection.RemoteAddr()))
 		if sessionErr != nil {
 			s.finish(sessionErr)
 			return
@@ -348,11 +316,11 @@ func (s *staticKeyClientSession) checkKeepalive(now time.Time) error {
 	lastInboundTime := s.lastInboundTime
 	lastOutboundTime := s.lastOutboundTime
 	s.access.Unlock()
-	pingRestart := s.parent.options.Timing.PingRestart
+	pingRestart := s.timing.PingRestart
 	if pingRestart > 0 && !now.Before(lastInboundTime.Add(pingRestart)) {
 		return ErrPingRestartTimeout
 	}
-	pingInterval := s.parent.options.Timing.PingInterval
+	pingInterval := s.timing.PingInterval
 	if pingInterval > 0 && !now.Before(lastOutboundTime.Add(pingInterval)) {
 		messages := s.dataChannelMessages()
 		if messages != nil {
@@ -366,7 +334,7 @@ func (s *staticKeyClientSession) setReady(ready bool) {
 	s.access.Lock()
 	s.ready = ready
 	s.access.Unlock()
-	s.parent.signalStateChanged()
+	s.tunnel.signalStateChanged()
 }
 
 func (s *staticKeyClientSession) finish(err error) {
