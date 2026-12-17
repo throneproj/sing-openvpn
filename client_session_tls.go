@@ -289,8 +289,8 @@ func (c *tlsClient) handshake() error {
 
 func (c *tlsClient) Start() {
 	c.tunnel.publish(TunnelConfigurationEventInitial)
-	c.tunnel.startLoop(c.controlMessageLoop)
-	c.tunnel.startLoop(c.keepalive.runLoop)
+	c.tunnel.loops.Go(c.controlMessageLoop)
+	c.tunnel.loops.Go(c.keepalive.runLoop)
 }
 
 func (c *tlsClient) Done() <-chan error {

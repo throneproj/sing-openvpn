@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -44,14 +45,6 @@ func (c *Client) newTunnel(remote clientRemote) *clientTunnel {
 	}
 	tunnel.data.framing.Store(newDataChannelFraming(c.dataPlane.compression, c.options.DataChannel.Fragment, c.dataPlane.allowCompressionPolicy))
 	return tunnel
-}
-
-func (t *clientTunnel) startLoop(loop func()) {
-	t.loops.Add(1)
-	go func() {
-		defer t.loops.Done()
-		loop()
-	}()
 }
 
 func (t *clientTunnel) snapshot() TunnelConfiguration {
@@ -197,9 +190,9 @@ func (t *clientTunnel) mergePushedOptions(options pushedOptions, routeNoPull boo
 		updatedConfiguration.VPNGatewayIPv6 = vpnGatewayIPv6
 	}
 	if options.TunMTU > 0 {
-		minimumTunMTU := uint32(576)
+		minimumTunMTU := uint32(header.IPv4MinimumProcessableDatagramSize)
 		if len(updatedConfiguration.LocalIPv6) > 0 {
-			minimumTunMTU = 1280
+			minimumTunMTU = header.IPv6MinimumMTU
 		}
 		if options.TunMTU < minimumTunMTU {
 			parseErrors = append(parseErrors, pushedOptionParseError{

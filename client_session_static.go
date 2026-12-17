@@ -106,7 +106,7 @@ func (s *staticKeyClientSession) Initialize(ctx context.Context) error {
 
 func (s *staticKeyClientSession) Start() {
 	s.tunnel.publish(TunnelConfigurationEventInitial)
-	s.tunnel.startLoop(s.readLoop)
+	s.tunnel.loops.Go(s.readLoop)
 }
 
 func (s *staticKeyClientSession) Done() <-chan error {
